@@ -10,7 +10,6 @@ from langchain_community.document_loaders import (
     BSHTMLLoader,
     CSVLoader,
     Docx2txtLoader,
-    OutlookMessageLoader,
     PyPDFLoader,
     TextLoader,
     UnstructuredEPubLoader,
@@ -34,6 +33,79 @@ from open_webui.env import GLOBAL_LOG_LEVEL, REQUESTS_VERIFY
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
 log = logging.getLogger(__name__)
+
+
+class OutlookMessageLoaderWithHtmlFallback:
+    """
+    Custom Outlook MSG loader that handles HTML-only emails.
+
+    The standard LangChain OutlookMessageLoader uses msg.body which returns None
+    for HTML-only emails (very common in modern Outlook). This loader provides
+    fallback to htmlBody and rtfBody.
+
+    Requires: pip install extract-msg beautifulsoup4
+    """
+
+    def __init__(self, file_path: str):
+        self.file_path = file_path
+
+    def load(self) -> list[Document]:
+        try:
+            import extract_msg
+        except ImportError:
+            raise ImportError(
+                "extract_msg is not installed. "
+                "Please install it with `pip install extract-msg`"
+            )
+
+        msg = extract_msg.Message(self.file_path)
+
+        try:
+            # Try plain text body first
+            content = msg.body
+
+            # Fallback to HTML body if plain text is None or empty
+            if not content and msg.htmlBody:
+                try:
+                    from bs4 import BeautifulSoup
+                    content = BeautifulSoup(msg.htmlBody, "html.parser").get_text(
+                        separator="\n", strip=True
+                    )
+                except ImportError:
+                    # If BeautifulSoup not available, use raw HTML
+                    log.warning(
+                        "beautifulsoup4 not installed, using raw HTML content. "
+                        "Install with: pip install beautifulsoup4"
+                    )
+                    content = msg.htmlBody
+
+            # Fallback to RTF body if still no content
+            if not content and msg.rtfBody:
+                try:
+                    content = msg.rtfBody.decode("utf-8", errors="ignore")
+                except Exception as e:
+                    log.warning(f"Failed to decode RTF body: {e}")
+
+            # Final fallback to empty string to prevent validation error
+            if content is None:
+                content = ""
+                log.warning(
+                    f"No content could be extracted from MSG file: {self.file_path}"
+                )
+
+            return [
+                Document(
+                    page_content=content,
+                    metadata={
+                        "source": str(self.file_path),
+                        "subject": msg.subject or "",
+                        "sender": msg.sender or "",
+                        "date": str(msg.date) if msg.date else "",
+                    },
+                )
+            ]
+        finally:
+            msg.close()
 
 known_source_ext = [
     "go",
@@ -392,7 +464,7 @@ class Loader:
             ] or file_ext in ["ppt", "pptx"]:
                 loader = UnstructuredPowerPointLoader(file_path)
             elif file_ext == "msg":
-                loader = OutlookMessageLoader(file_path)
+                loader = OutlookMessageLoaderWithHtmlFallback(file_path)
             elif file_ext == "odt":
                 loader = UnstructuredODTLoader(file_path)
             elif self._is_text_file(file_ext, file_content_type):
